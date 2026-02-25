@@ -1,0 +1,39 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+ENV/
+build/
+dist/
+*.spec
+*.egg-info/
+
+# --- 项目运行产生的数据 (不要上传) ---
+# 数据库文件
+*.db
+*.sqlite
+*.sqlite3
+
+# 下载的漫画内容
+MangaDownloads/
+covers/
+temp_cover.png
+temp.png
+
+# 日志文件
+*.log
+
+# --- 编辑器/IDE ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# --- 系统文件 ---
+.DS_Store
+Thumbs.db
