@@ -32,7 +32,9 @@ RawMangaDownloader 是一个基于 Python 和 PySide6 开发的桌面端漫画�
 
 ## 🚀 安装步骤
 
-1.  **克隆项目**
+1.  **下载源码**
+   或者
+    **克隆仓库**
     ```bash
     git clone 
     cd 
@@ -90,3 +92,4 @@ RawMangaDownloader 是一个基于 Python 和 PySide6 开发的桌面端漫画�
 * **数据存储**：所有元数据存储在本地 `manga_manager.db` 文件中，请勿随意删除以免数据丢失。
 
 * **版权提示**：本工具仅供个人学习与研究使用，请下载后于 24 小时内删除，支持正版漫画。
+
