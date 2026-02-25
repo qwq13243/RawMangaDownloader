@@ -1,6 +1,6 @@
-# Manga Manager Pro
+# RawMangaDownloader
 
-Manga Manager Pro 是一个基于 Python 和 PySide6 开发的桌面端漫画管理工具。它支持从多个在线源站（如 KlManga, NicoManga, Rawkuma）搜索、追踪并下载漫画章节，提供本地元数据编辑、封面管理及自动化下载功能。
+RawMangaDownloader 是一个基于 Python 和 PySide6 开发的桌面端漫画管理工具。它支持从多个在线源站（如 KlManga, NicoManga, Rawkuma）搜索、追踪并下载漫画章节，提供本地元数据编辑、封面管理及自动化下载功能。
 
 ## 📋 功能特性
 
@@ -88,4 +88,5 @@ Manga Manager Pro 是一个基于 Python 和 PySide6 开发的桌面端漫画管
 * **网络环境**：部分源站可能需要稳定的网络连接，若访问失败请尝试在设置中配置代理。
 * **反爬机制**：程序内置了基础的重试与等待机制，但若源站更新反爬策略，可能导致抓取失败，需等待代码更新。
 * **数据存储**：所有元数据存储在本地 `manga_manager.db` 文件中，请勿随意删除以免数据丢失。
+
 * **版权提示**：本工具仅供个人学习与研究使用，请下载后于 24 小时内删除，支持正版漫画。
