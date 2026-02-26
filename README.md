@@ -23,7 +23,7 @@ RawMangaDownloader 是一个基于 Python 和 PySide6 开发的桌面端漫画�
 ## 🛠️ 环境要求
 
 * **Python**: 3.10， 3.11， 3.12， 3.13（3.14明确不可）
-* **操作系统**: Windows, macOS, Linux
+* **操作系统**: Windows
 * **依赖库**:
     * PySide6 (GUI 框架)
     * playwright (浏览器自动化)
@@ -92,4 +92,5 @@ RawMangaDownloader 是一个基于 Python 和 PySide6 开发的桌面端漫画�
 * **数据存储**：所有元数据存储在本地 `manga_manager.db` 文件中，请勿随意删除以免数据丢失。
 
 * **版权提示**：本工具仅供个人学习与研究使用，请下载后于 24 小时内删除，支持正版漫画。
+
 
