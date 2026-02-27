@@ -6,6 +6,7 @@ import shutil
 import subprocess
 from pathlib import Path
 import re
+from PySide6.QtWidgets import QSizePolicy
 
 # PySide6 导入修复：QUrl, QThread, Signal 必须在 QtCore 中
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
@@ -98,7 +99,8 @@ class DBHelper:
 
     def get_all_manga(self):
         cursor = self.conn.cursor()
-        cursor.execute("SELECT id, title_romaji, title_zh, cover_path FROM manga ORDER BY id DESC")
+        # 将查询字段补充完整并按 中文、日文、罗马音 顺序提取
+        cursor.execute("SELECT id, title_zh, title_jp, title_romaji, cover_path FROM manga ORDER BY id DESC")
         return cursor.fetchall()
 
     def get_manga_detail(self, manga_id):
@@ -176,6 +178,11 @@ class DBHelper:
         self.conn.cursor().execute("DELETE FROM manga WHERE id=?", (manga_id,))
         self.conn.commit()
 
+    def update_manga_cover(self, manga_id, cover_path):
+        cursor = self.conn.cursor()
+        cursor.execute("UPDATE manga SET cover_path=? WHERE id=?", (cover_path, manga_id))
+        self.conn.commit()
+
 db = DBHelper()
 
 # ================= 工具函数 =================
@@ -238,15 +245,73 @@ class WorkerThread(QThread):
                     
                     self.progress_signal.emit(f"正在 {source_key} 搜索: {self.kwargs['keyword']}...")
                     res = scraper.search(page, self.kwargs["keyword"])
-                    self.finished_signal.emit({"type": "search", "data": res})
                     
-                elif self.task_type == "get_chapters":
-                    source_key = self.kwargs.get("source", "rawkuma")
+                    # 遍历搜索结果并同步获取章节信息，逐条通过信号发送
+                    for item in res:
+                        if self.is_cancelled:
+                            break
+                        try:
+                            chapters = scraper.get_chapters(page, item["url"])
+                            item["chapters_raw"] = chapters
+                            item["chapter_count"] = len(chapters)
+                            
+                            nums =[]
+                            for cap in chapters:
+                                match = re.search(r'(\d+(?:\.\d+)?)', cap.get("title", ""))
+                                if match: nums.append(float(match.group(1)))
+                            
+                            if nums:
+                                min_num = int(min(nums)) if min(nums).is_integer() else min(nums)
+                                max_num = int(max(nums)) if max(nums).is_integer() else max(nums)
+                                item["chapter_range"] = f"{min_num}-{max_num}"
+                            else:
+                                item["chapter_range"] = f"共{len(chapters)}章"
+                        except Exception:
+                            item["chapters_raw"] = []
+                            item["chapter_count"] = 0
+                            item["chapter_range"] = "无章节"
+                            
+                        self.finished_signal.emit({"type": "search_item", "item": item, "source": source_key})
+                    
+                    self.finished_signal.emit({"type": "search_done", "source": source_key})
+                    
+                elif self.task_type == "download_cover":
+                    source_key = self.kwargs.get("source")
+                    manga_url = self.kwargs.get("url")
+                    save_dir = self.kwargs.get("save_dir")
+                    manga_id = self.kwargs.get("manga_id")
+                    
+                    os.makedirs(save_dir, exist_ok=True)
                     scraper = SCRAPERS.get(source_key)
-                    self.progress_signal.emit(f"正在获取章节列表 ({source_key})...")
-                    res = scraper.get_chapters(page, self.kwargs["url"])
-                    self.finished_signal.emit({"type": "chapters", "data": res, "source": source_key})
-                    
+                    if scraper:
+                        cover_path = scraper.download_manga_cover(context, manga_url, save_dir)
+                        if cover_path and os.path.exists(cover_path):
+                            
+                            # --- 新增：针对 klmanga 的封面进行 B6 比例拉伸覆盖 ---
+                            if source_key == "klmanga":
+                                from PySide6.QtGui import QImage
+                                from PySide6.QtCore import Qt
+                                
+                                img = QImage(cover_path)
+                                if not img.isNull():
+                                    target_width = img.width()
+                                    target_height = int(target_width * 1.414) # B6 比例
+                                    
+                                    # 忽略原图比例，宽度不变，强行拉伸高度
+                                    scaled_img = img.scaled(
+                                        target_width, 
+                                        target_height, 
+                                        Qt.IgnoreAspectRatio, 
+                                        Qt.SmoothTransformation
+                                    )
+                                    # 覆盖保存回原路径
+                                    scaled_img.save(cover_path)
+                            # ----------------------------------------------------
+
+                            # 仅更新这一本漫画的封面路径，并发送完成信号
+                            db.update_manga_cover(manga_id, cover_path)
+                            self.finished_signal.emit({"type": "cover_downloaded", "manga_id": manga_id})
+                
                 elif self.task_type == "download":
                     chapter_list = self.kwargs["chapters"]
                     base_dir = self.kwargs["base_dir"]
@@ -392,6 +457,8 @@ class DetailDialog(QDialog):
         
         info_group = QGroupBox("元数据编辑")
         info_layout = QFormLayout()
+        
+        # 【修改】调整输入框定义顺序，虽然后面 addRow 顺序才是关键，但保持一致更好
         self.edit_zh = QLineEdit(self.manga_info['title_zh'] or "")
         self.edit_jp = QLineEdit(self.manga_info['title_jp'] or "")
         self.edit_romaji = QLineEdit(self.manga_info['title_romaji'] or "")
@@ -399,7 +466,6 @@ class DetailDialog(QDialog):
         btn_upload = QPushButton("上传封面")
         btn_upload.clicked.connect(self.upload_cover)
         
-        # ---【新增代码开始】---
         btn_save_info = QPushButton("💾 保存修改")
         btn_save_info.setStyleSheet("background: #E8F5E9; font-weight: bold; color: #2E7D32;")
         btn_save_info.clicked.connect(self.save_manga_info)
@@ -407,12 +473,12 @@ class DetailDialog(QDialog):
         btn_hbox = QHBoxLayout()
         btn_hbox.addWidget(btn_upload)
         btn_hbox.addWidget(btn_save_info)
-        # ---【新增代码结束】---
         
+        # 【修改】严格按照 中文 > 日文 > 罗马音 的顺序添加行
         info_layout.addRow("中文名", self.edit_zh)
         info_layout.addRow("日文名", self.edit_jp)
         info_layout.addRow("罗马音", self.edit_romaji)
-        info_layout.addRow(btn_hbox)  # 把原先单按钮替换成了包含两颗按钮的布局
+        info_layout.addRow(btn_hbox)
         
         btn_layout = QVBoxLayout()
         btn_refresh = QPushButton("🔄 更新章节")
@@ -432,7 +498,8 @@ class DetailDialog(QDialog):
         info_group.setLayout(info_layout)
         top_layout.addWidget(self.lbl_cover)
         top_layout.addWidget(info_group, 1)
-        top_layout.addLayout(btn_layout)
+        top_layout.addLayout(btn_layout) 
+        
 
         # --- 中部：章节列表 ---
         list_group = QGroupBox("章节列表")
@@ -495,7 +562,7 @@ class DetailDialog(QDialog):
             ext = os.path.splitext(f)[1]
             dest_path = os.path.join(dest_dir, f"manga_{self.manga_id}{ext}")
             shutil.copy(f, dest_path)
-            db.update_manga_info(self.manga_id, {'cover': dest_path})
+            db.update_manga_cover(self.manga_id, dest_path)
             self.manga_info = db.get_manga_detail(self.manga_id)
             self.update_cover_display()
             self.log("封面已更新")
@@ -678,37 +745,46 @@ class DetailDialog(QDialog):
             event.accept()
 
 
+# 需要引入 QThread 的变体或者使用多个 WorkerThread 实例
+# 原有的 WorkerThread 是单任务的，我们需要在 AddMangaDialog 中管理多个线程
+
 class AddMangaDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("新建漫画")
         self.setModal(True)
-        self.resize(600, 450)
-        self.results_data = []
+        self.resize(700, 500)
+        self.results_data = [] # 存储所有源的搜索结果
+        self.search_threads = [] # 存储当前的搜索线程列表
         self.init_ui()
 
     def init_ui(self):
         layout = QVBoxLayout(self)
         
+        # 【修改】移除源站选择下拉框，只保留搜索框
         input_layout = QHBoxLayout()
-        self.combo_source = QComboBox()
-        self.combo_source.addItems(["klmanga", "nicomanga", "rawkuma"])
         self.input_keyword = QLineEdit()
-        self.input_keyword.setPlaceholderText("输入日文名或罗马音搜索...")
-        btn_search = QPushButton("搜索")
+        self.input_keyword.setPlaceholderText("输入日文名或罗马音搜索 (将同时搜索所有源站)...")
+        self.input_keyword.returnPressed.connect(self.do_search) # 支持回车搜索
+        
+        btn_search = QPushButton("🔍 全站搜索")
+        btn_search.setStyleSheet("background: #E3F2FD; font-weight: bold;")
         btn_search.clicked.connect(self.do_search)
         
-        input_layout.addWidget(QLabel("源站:"))
-        input_layout.addWidget(self.combo_source)
         input_layout.addWidget(self.input_keyword, 1)
         input_layout.addWidget(btn_search)
         
         self.list_results = QListWidget()
         self.list_results.itemClicked.connect(self.on_result_click)
+        # 增加提示标签
+        self.lbl_status = QLabel("就绪")
+        self.lbl_status.setStyleSheet("color: #666; font-style: italic;")
         
         preview_frame = QFrame()
+        preview_frame.setEnabled(False) # 初始禁用，直到选择结果
         preview_layout = QFormLayout(preview_frame)
         self.preview_title = QLabel("-")
+        self.preview_title.setWordWrap(True)
         self.edit_zh = QLineEdit()
         self.edit_jp = QLineEdit()
         self.edit_romaji = QLineEdit()
@@ -718,84 +794,138 @@ class AddMangaDialog(QDialog):
         preview_layout.addRow("日文名", self.edit_jp)
         preview_layout.addRow("罗马音", self.edit_romaji)
         
-        btn_confirm = QPushButton("确认添加")
+        btn_confirm = QPushButton("确认添加并获取章节")
         btn_confirm.clicked.connect(self.confirm_add)
         btn_confirm.setEnabled(False)
         self.btn_confirm = btn_confirm
 
         layout.addLayout(input_layout)
+        layout.addWidget(self.lbl_status)
         layout.addWidget(self.list_results, 1)
         layout.addWidget(preview_frame)
         layout.addWidget(btn_confirm)
 
     def do_search(self):
         kw = self.input_keyword.text().strip()
-        if not kw: return
-        self.list_results.clear()
-        self.list_results.addItem("搜索中...")
-        self.btn_confirm.setEnabled(False)
+        if not kw: 
+            QMessageBox.warning(self, "提示", "请输入搜索关键词")
+            return
         
-        source = self.combo_source.currentText()
-        self.thread = WorkerThread("search", {"keyword": kw, "source": source})
-        self.thread.finished_signal.connect(self.on_search_done)
-        self.thread.error_signal.connect(lambda e: QMessageBox.warning(self, "错误", e))
-        self.thread.start()
-
-    def on_search_done(self, result):
+        # 中止之前未完成的搜索线程
+        for t in getattr(self, 'search_threads',[]):
+            if t.isRunning():
+                t.cancel()
+        self.search_threads =[]
+        
         self.list_results.clear()
-        if result['type'] == 'search':
-            self.results_data = result['data']
-            if not self.results_data:
-                self.list_results.addItem("未找到结果")
-                return
-            for item in self.results_data:
-                self.list_results.addItem(item['title'])
-        else:
-            self.list_results.addItem("搜索异常")
+        self.results_data =[]
+        self.preview_title.setText("-")
+        self.btn_confirm.setEnabled(False)
+        self.lbl_status.setText("正在并发搜索并获取章节统计，请稍候...")
+        
+        sources =["klmanga", "nicomanga", "rawkuma"]
+        for source in sources:
+            thread = WorkerThread("search", {"keyword": kw, "source": source})
+            thread.finished_signal.connect(self.on_single_search_done)
+            thread.error_signal.connect(lambda e, s=source: self.log_error(s, e))
+            thread.start()
+            self.search_threads.append(thread)
+
+    def log_error(self, source, error_msg):
+        # 简单的错误记录，不弹窗打断，只在状态栏或日志体现，因为是多线程
+        print(f"[{source}] 搜索错误: {error_msg}")
+
+    def on_single_search_done(self, result):
+        if result.get('type') == 'search_item':
+            item = result.get('item')
+            src = result.get('source')
+            item['source_key'] = src
+            self.results_data.append(item)
+            
+            # 显示格式: Title[source]1-56
+            display_text = f"{item['title']}[{src}]{item.get('chapter_range', '')}"
+            self.list_results.addItem(display_text)
+            
+        elif result.get('type') == 'search_done':
+            src = result.get('source')
+            self.lbl_status.setText(f"{src} 节点数据处理完成。")
 
     def on_result_click(self, item):
         row = self.list_results.row(item)
         if 0 <= row < len(self.results_data):
             data = self.results_data[row]
-            self.preview_title.setText(data['title'])
-            self.edit_romaji.setText(data['title'])
-            self.btn_confirm.setEnabled(True)
-            self.selected_url = data['url']
-            self.selected_source = self.combo_source.currentText()
+            self.show_preview(data)
+
+
+    def show_preview(self, data):
+        """填充预览区域"""
+        self.preview_title.setText(f"{data['title']} ({data['source_key']})")
+        self.edit_romaji.setText(data['title']) # 默认填入
+        self.edit_zh.setText("")
+        self.edit_jp.setText("")
+        
+        # 保存当前选中的 URL 和源到实例变量供 confirm_add 使用
+        self.selected_url = data['url']
+        self.selected_source = data['source_key']
+        self.selected_chapters = data.get('chapters_raw') # 如果上面加载了，可以直接用
+        
+        # 启用确认按钮
+        self.btn_confirm.setEnabled(True)
+        # 启用预览框控件
+        for child in self.findChildren(QWidget):
+            if child.parent() == self.findChild(QFrame): # 粗略判断在 preview_frame 内
+                child.setEnabled(True)
 
     def confirm_add(self):
-        romaji = self.edit_romaji.text() or self.preview_title.text()
+        if not hasattr(self, 'selected_url'):
+            return
+            
+        romaji = self.edit_romaji.text() or self.preview_title.text().split(' [')[0]
         folder_name = clean_filename(romaji)
         
+        # 1. 先写入 manga 表
         manga_id = db.add_manga({
             "zh": self.edit_zh.text(),
             "jp": self.edit_jp.text(),
             "romaji": romaji,
             "cover": "",
             "folder": folder_name,
-            "url": getattr(self, 'selected_url', '')
+            "url": self.selected_url
         })
         
-        self.setWindowTitle("正在获取章节...")
-        self.btn_confirm.setEnabled(False)
-        
-        self.thread = WorkerThread("get_chapters", {"url": self.selected_url, "source": self.selected_source})
-        self.thread.finished_signal.connect(lambda r: self.on_chapters_done(manga_id, r))
-        self.thread.start()
+        # 新增下面两行代码存储状态供主窗口调用
+        self.new_manga_id = manga_id
+        self.new_folder = folder_name
 
-    def on_chapters_done(self, manga_id, result):
+        self.btn_confirm.setEnabled(False)
+        self.lbl_status.setText("正在保存章节数据到数据库...")
+        
+        # 2. 保存章节
+        # 如果之前预加载过 chapters_raw，直接用；否则需要重新跑一遍 get_chapters (这里假设预加载成功了)
+        if hasattr(self, 'selected_chapters') and self.selected_chapters:
+            db.save_chapters(manga_id, self.selected_chapters, self.selected_source)
+            QMessageBox.information(self, "成功", f"漫画已添加！\n来源：{self.selected_source}\n章节数：{len(self.selected_chapters)}")
+            self.accept()
+        else:
+            # 兜底：如果没预加载（理论上不会，因为按钮是加载完才启用的），则再跑一次
+            thread = WorkerThread("get_chapters", {"url": self.selected_url, "source": self.selected_source})
+            thread.finished_signal.connect(lambda r: self.on_final_save_done(manga_id, r))
+            thread.start()
+
+    def on_final_save_done(self, manga_id, result):
         if result['type'] == 'chapters':
             db.save_chapters(manga_id, result['data'], result['source'])
             QMessageBox.information(self, "成功", "漫画已添加！")
             self.accept()
         else:
-            QMessageBox.warning(self, "失败", "获取章节失败。")
-            self.accept()
+            QMessageBox.warning(self, "失败", "获取章节失败，添加取消。")
+            # 这里可能需要回滚 manga 记录，简单起见暂不回滚，用户可手动删除
+            self.reject()
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Manga Manager Pro")
+        self.setWindowTitle("RawMangaDownloader")
         self.resize(1000, 700)
         self.setStyleSheet("""
             QMainWindow { background-color: #FAFAFA; }
@@ -843,14 +973,84 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.scroll)
 
     def refresh_grid(self):
+    # 1. 清空现有布局
         while self.grid_layout.count():
             item = self.grid_layout.takeAt(0)
-            if item.widget(): item.widget().deleteLater()
+            if item.widget(): 
+                item.widget().deleteLater()
         
         mangas = db.get_all_manga()
         col_count = 6
-        for idx, (m_id, romaji, zh, cover) in enumerate(mangas):
-            title = zh if zh else romaji
+        
+        # 设定 B6 比例参数 (宽 : 高 = 1 : 1.414)
+        target_width = 130
+        target_height = int(target_width * 1.414) # 约 184px
+        
+        for idx, (m_id, zh, jp, romaji, cover) in enumerate(mangas):
+            title = zh if zh else (jp if jp else romaji)
+            
+            # --- 创建卡片容器 ---
+            card = QPushButton()
+            card.setFixedWidth(150)
+            # 移除自适应高度，改为固定宽度且根据内容最小化高度
+            card.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Minimum)
+            card.setStyleSheet("""
+                QPushButton {
+                    background: #FFF; 
+                    border: 1px solid #EEE; 
+                    border-radius: 8px; 
+                    padding: 5px; 
+                    text-align: center;
+                }
+            """)
+            
+            v_layout = QVBoxLayout(card)
+            v_layout.setContentsMargins(10, 10, 10, 10)
+            v_layout.setSpacing(8)
+            
+            # --- 图片处理 (强制 B6 比例) ---
+            lbl_img = QLabel()
+            lbl_img.setAlignment(Qt.AlignCenter)
+            lbl_img.setFixedSize(target_width, target_height) # 强制 Label 容器为 B6 尺寸
+            
+            if cover and os.path.exists(cover):
+                pixmap = QPixmap(cover)
+            else:
+                temp = os.path.join(os.getcwd(), "temp.png")
+                if not os.path.exists(temp): 
+                    generate_white_cover(temp)
+                pixmap = QPixmap(temp)
+            
+            # 使用 Qt.IgnoreAspectRatio 强制拉伸图片填充 B6 矩形
+            scaled_pixmap = pixmap.scaled(
+                target_width, 
+                target_height, 
+                Qt.IgnoreAspectRatio, 
+                Qt.SmoothTransformation
+            )
+            lbl_img.setPixmap(scaled_pixmap)
+            
+            # --- 标题处理 ---
+            lbl_title = QLabel(title)
+            lbl_title.setWordWrap(True)
+            lbl_title.setAlignment(Qt.AlignCenter)
+            lbl_title.setStyleSheet("font-weight: bold; color: #333;")
+            
+            # 组装布局
+            v_layout.addWidget(lbl_img)
+            v_layout.addWidget(lbl_title)
+            
+            # 添加到栅格布局
+            row = idx // col_count
+            col = idx % col_count
+            self.grid_layout.addWidget(card, row, col)
+        
+        mangas = db.get_all_manga()
+        col_count = 6
+        # 接收5个参数，并实现 中文＞日文＞罗马音 的优先级显示
+        for idx, (m_id, zh, jp, romaji, cover) in enumerate(mangas):
+            title = zh if zh else (jp if jp else romaji)
+            
             card = QPushButton()
             card.setFixedSize(140, 200)
             card.setStyleSheet("QPushButton {background: #FFF; border: 1px solid #EEE; border-radius: 8px; padding: 5px; text-align: center;}")
@@ -884,6 +1084,9 @@ class MainWindow(QMainWindow):
         dlg = AddMangaDialog(self)
         if dlg.exec() == QDialog.Accepted:
             self.refresh_grid()
+            # 从外部触发完全独立的封面获取逻辑
+            if hasattr(dlg, 'new_manga_id'):
+                self.start_cover_download(dlg.new_manga_id, dlg.selected_url, dlg.selected_source, dlg.new_folder)
 
     def open_settings(self):
         SettingsDialog(self).exec()
@@ -892,6 +1095,23 @@ class MainWindow(QMainWindow):
         dlg = DetailDialog(manga_id, self)
         dlg.exec()
         self.refresh_grid()
+
+    def start_cover_download(self, manga_id, url, source, folder_name):
+        base_dir = db.get_setting("base_dir")
+        save_dir = os.path.join(base_dir, folder_name)
+        
+        self.cover_thread = WorkerThread("download_cover", {
+            "source": source, 
+            "url": url, 
+            "save_dir": save_dir, 
+            "manga_id": manga_id
+        })
+        self.cover_thread.finished_signal.connect(self.on_cover_downloaded)
+        self.cover_thread.start()
+
+    def on_cover_downloaded(self, result):
+        if result.get("type") == "cover_downloaded":
+            self.refresh_grid()
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)

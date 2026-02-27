@@ -42,6 +42,10 @@ class BaseScraper:
         具体逻辑下放给各个子类实现，最终需返回 (是否成功, 本地存储路径)
         """
         raise NotImplementedError
+    
+    def download_manga_cover(self, context, manga_url, save_dir):
+        """独立功能：获取并在指定目录保存漫画封面，统一命名为 cover"""
+        raise NotImplementedError
 
 # ---------------- KlManga ----------------
 class KlMangaScraper(BaseScraper):
@@ -201,6 +205,27 @@ class KlMangaScraper(BaseScraper):
         finally:
             page.close()
 
+    def download_manga_cover(self, context, manga_url, save_dir):
+        page = context.new_page()
+        try:
+            page.goto(manga_url, wait_until="domcontentloaded")
+            img_locator = page.locator('.main-thumb img')
+            img_locator.wait_for(state="visible", timeout=10000)
+            img_url = img_locator.get_attribute('src')
+            if not img_url: return None
+            
+            ext = os.path.splitext(urllib.parse.urlparse(img_url).path)[1] or '.jpg'
+            save_path = os.path.join(save_dir, f"cover{ext}")
+            
+            user_agent = page.evaluate("navigator.userAgent")
+            success = self._download_and_convert_image(img_url, save_path, manga_url, user_agent)
+            return str(save_path) if success else None
+        except Exception as e:
+            print(f"KlManga封面获取异常: {e}")
+            return None
+        finally:
+            page.close()
+
 # ---------------- NicoManga ----------------
 class NicoMangaScraper(BaseScraper):
     source_name = "NicoManga"
@@ -307,6 +332,32 @@ class NicoMangaScraper(BaseScraper):
             if dl_page and not dl_page.is_closed(): dl_page.close()
             if not page.is_closed(): page.close()
 
+    def download_manga_cover(self, context, manga_url, save_dir):
+        page = context.new_page()
+        try:
+            page.goto(manga_url, wait_until="domcontentloaded")
+            img_locator = page.locator('.manga-cover-wrapper img')
+            img_locator.wait_for(state="visible", timeout=10000)
+            img_url = img_locator.get_attribute('src')
+            if not img_url: return None
+            
+            ext = os.path.splitext(urllib.parse.urlparse(img_url).path)[1] or '.jpg'
+            if ext.lower() not in['.jpg', '.jpeg', '.png', '.webp']: ext = '.jpg'
+            save_path = os.path.join(save_dir, f"cover{ext}")
+            
+            headers = {"User-Agent": page.evaluate("navigator.userAgent"), "Referer": manga_url}
+            resp = requests.get(img_url, headers=headers, timeout=15, verify=False)
+            if resp.status_code == 200:
+                with open(save_path, 'wb') as f:
+                    f.write(resp.content)
+                return str(save_path)
+            return None
+        except Exception as e:
+            print(f"NicoManga封面获取异常: {e}")
+            return None
+        finally:
+            page.close()
+
 # ---------------- Rawkuma ----------------
 class RawkumaScraper(BaseScraper):
     source_name = "Rawkuma"
@@ -386,3 +437,29 @@ class RawkumaScraper(BaseScraper):
             return False, None
         finally:
             if not page.is_closed(): page.close()
+
+    def download_manga_cover(self, context, manga_url, save_dir):
+        page = context.new_page()
+        try:
+            page.goto(manga_url, wait_until="domcontentloaded")
+            img_locator = page.locator('img.wp-post-image').first
+            img_locator.wait_for(state="visible", timeout=10000)
+            img_url = img_locator.get_attribute('src')
+            if not img_url: return None
+            
+            ext = os.path.splitext(urllib.parse.urlparse(img_url).path)[1] or '.jpg'
+            if ext.lower() not in['.jpg', '.jpeg', '.png', '.webp']: ext = '.jpg'
+            save_path = os.path.join(save_dir, f"cover{ext}")
+            
+            headers = {"User-Agent": page.evaluate("navigator.userAgent"), "Referer": manga_url}
+            resp = requests.get(img_url, headers=headers, timeout=15, verify=False)
+            if resp.status_code == 200:
+                with open(save_path, 'wb') as f:
+                    f.write(resp.content)
+                return str(save_path)
+            return None
+        except Exception as e:
+            print(f"Rawkuma封面获取异常: {e}")
+            return None
+        finally:
+            page.close()
