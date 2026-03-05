@@ -36,7 +36,7 @@ class BaseScraper:
     def get_chapters(self, page, manga_url): 
         raise NotImplementedError
 
-    def download_chapter(self, context, manga_save_path, chapter_title, chapter_url, progress_callback=None, cancel_check=None):
+    def download_chapter(self, context, manga_save_path, chapter_title, chapter_url, progress_callback=None, cancel_check=None, dl_url=None):
         """
         统一接口：由于不同站点下载方式不同（逐图下载 vs ZIP下载），
         具体逻辑下放给各个子类实现，最终需返回 (是否成功, 本地存储路径)
@@ -110,7 +110,7 @@ class KlMangaScraper(BaseScraper):
             print(f"KlManga图片处理失败: {e}")
             return False
 
-    def download_chapter(self, context, manga_save_path, chapter_title, chapter_url, progress_callback=None, cancel_check=None):
+    def download_chapter(self, context, manga_save_path, chapter_title, chapter_url, progress_callback=None, cancel_check=None, dl_url=None):
         page = context.new_page()
         user_agent = page.evaluate("navigator.userAgent")
         chapter_dir_name = clean_filename(chapter_title)
@@ -272,7 +272,7 @@ class NicoMangaScraper(BaseScraper):
             chapters.append({"title": clean_filename(title), "url": href, "source": self.source_name})
         return chapters
 
-    def download_chapter(self, context, manga_save_path, chapter_title, chapter_url, progress_callback=None, cancel_check=None):
+    def download_chapter(self, context, manga_save_path, chapter_title, chapter_url, progress_callback=None, cancel_check=None, dl_url=None):
         page = context.new_page()
         chapter_dir_name = clean_filename(chapter_title)
         chapter_dir = Path(manga_save_path) / chapter_dir_name
@@ -368,10 +368,10 @@ class RawkumaScraper(BaseScraper):
         try:
             page.wait_for_selector('#search-results', timeout=30000)
         except: 
-            return []
+            return[]
         
         result_elements = page.locator('#search-results a.text-base.font-medium').all()
-        return [{"title": clean_filename(el.inner_text().strip()), "url": el.get_attribute('href'), "source": self.source_name} for el in result_elements]
+        return[{"title": clean_filename(el.inner_text().strip()), "url": el.get_attribute('href'), "source": self.source_name} for el in result_elements]
 
     def get_chapters(self, page, manga_url):
         page.goto(manga_url, timeout=60000, wait_until="domcontentloaded")
@@ -382,52 +382,145 @@ class RawkumaScraper(BaseScraper):
             time.sleep(2)
             page.wait_for_selector('#chapter-list div[data-chapter-number]', timeout=30000)
         except:
-            return []
+            return[]
             
         chapter_rows = page.locator('#chapter-list div[data-chapter-number]').all()
-        chapters = []
+        chapters =[]
         for el in chapter_rows:
             try:
                 title = clean_filename(el.locator('.font-medium').inner_text().strip())
-                dl_url = el.locator('a[href*="drive.google.com"]').get_attribute('href')
-                # !! 注意：存进数据库的URL是Google Drive直链 !!
-                if title and dl_url:
-                    chapters.append({"title": title, "url": dl_url, "source": self.source_name})
+                # 获取阅读页链接作为主要 URL (应对 fallback)
+                read_url_locator = el.locator('a').first
+                read_url = read_url_locator.get_attribute('href') if read_url_locator.count() > 0 else ""
+                
+                # 获取 GDrive 直链存入 dl_url
+                dl_url_locator = el.locator('a[href*="drive.google.com"]')
+                dl_url = dl_url_locator.get_attribute('href') if dl_url_locator.count() > 0 else ""
+                
+                if title and read_url:
+                    chapters.append({"title": title, "url": read_url, "dl_url": dl_url, "source": self.source_name})
             except: pass
         return chapters
 
-    def download_chapter(self, context, manga_save_path, chapter_title, chapter_url, progress_callback=None, cancel_check=None):
+    def _download_and_convert_image(self, img_url, save_path, referer, user_agent):
+        headers = {
+            "Referer": referer,
+            "User-Agent": user_agent,
+            "Origin": urllib.parse.urlparse(referer).scheme + "://" + urllib.parse.urlparse(referer).netloc
+        }
+        try:
+            response = requests.get(img_url, headers=headers, timeout=15, verify=False, stream=True)
+            response.raise_for_status()
+            image_data = BytesIO(response.content)
+            image = Image.open(image_data)
+            
+            if image.mode in ('RGBA', 'LA') or (image.mode == 'P' and 'transparency' in image.info):
+                background = Image.new('RGB', image.size, (255, 255, 255))
+                if image.mode == 'P':
+                    image = image.convert('RGBA')
+                if image.mode == 'RGBA':
+                    background.paste(image, mask=image.split()[3])
+                else:
+                    background.paste(image, mask=image.split()[-1])
+                image = background
+            else:
+                image = image.convert('RGB')
+                
+            image.save(save_path, 'JPEG', quality=95)
+            return True
+        except Exception as e:
+            print(f"Rawkuma图片处理失败: {e}")
+            return False
+
+    def download_chapter(self, context, manga_save_path, chapter_title, chapter_url, progress_callback=None, cancel_check=None, dl_url=None):
         page = context.new_page()
+        user_agent = page.evaluate("navigator.userAgent")
         chapter_dir_name = clean_filename(chapter_title)
         chapter_dir = Path(manga_save_path) / chapter_dir_name
         chapter_dir.mkdir(parents=True, exist_ok=True)
         
         try:
-            if progress_callback: progress_callback(30, 100, f"触发静默下载...")
+            target_dl_url = dl_url if dl_url else chapter_url
             
-            # 由于Rawkuma数据库中存的是 GDrive直链，直接 evaluate 触发下载即可
-            with page.expect_download(timeout=120000) as download_info:
-                page.evaluate(f"window.location.href = '{chapter_url}';")
+            # --- 阶段 1: 尝试 Google Drive ZIP 下载 ---
+            if "drive.google.com" in target_dl_url:
+                if progress_callback: progress_callback(30, 100, f"尝试 Google Drive 下载...")
+                try:
+                    with page.expect_download(timeout=5000) as download_info:
+                        page.evaluate(f"window.location.href = '{target_dl_url}';")
+                    
+                    download = download_info.value
+                    zip_path = chapter_dir / f"{chapter_dir_name}.zip"
+                    download.save_as(str(zip_path))
+                    
+                    # 检查是否为有效 ZIP，规避超限时下载到 HTML 错误页的情况
+                    if zipfile.is_zipfile(zip_path):
+                        if progress_callback: progress_callback(85, 100, "解压并清理 ZIP...")
+                        with zipfile.ZipFile(zip_path, 'r') as zip_ref:
+                            zip_ref.extractall(chapter_dir)
+                        try: os.remove(zip_path)
+                        except: pass
+                        if progress_callback: progress_callback(100, 100, "完成")
+                        return True, str(chapter_dir)
+                    else:
+                        try: os.remove(zip_path)
+                        except: pass
+                        raise Exception("下载的文件非ZIP格式(通常为达到下载配额)")
+                except Exception as e:
+                    if progress_callback: progress_callback(40, 100, "Google Drive 下载限额或失败，切换至网页图片抓取...")
             
-            download = download_info.value
-            zip_path = chapter_dir / f"{chapter_dir_name}.zip"
-            
-            if progress_callback: progress_callback(60, 100, f"保存 ZIP 文件...")
-            download.save_as(str(zip_path))
-            
-            if progress_callback: progress_callback(85, 100, "解压并清理 ZIP...")
-            extract_success = False
-            try:
-                with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-                    zip_ref.extractall(chapter_dir)
-                extract_success = True
-            except Exception as zip_err:
-                print(f"Rawkuma解压失败: {zip_err}")
+            # --- 阶段 2: 降级回网页源图片抓取 ---
+            target_read_url = chapter_url if "rawkuma.net" in chapter_url else None
+            if not target_read_url:
+                if progress_callback: progress_callback(0, 0, "缺少该章节阅读页 URL，无法切换下载方式")
+                return False, None
                 
-            if extract_success:
-                try: os.remove(zip_path)
-                except: pass
-                if progress_callback: progress_callback(100, 100, "完成")
+            if progress_callback: progress_callback(50, 100, f"正在加载章节阅读页...")
+            page.goto(target_read_url, timeout=60000, wait_until="domcontentloaded")
+            
+            try:
+                page.wait_for_selector('section[data-image-data] img', timeout=15000)
+            except: pass
+            time.sleep(2)
+            
+            img_elements = page.locator('section[data-image-data] img').all()
+            if not img_elements:
+                img_elements = page.locator('section.w-full.flex-col img').all()
+                
+            img_urls =[]
+            for img in img_elements:
+                src = img.get_attribute('src')
+                if src and src not in img_urls:
+                    img_urls.append(src)
+            
+            if not img_urls:
+                if progress_callback: progress_callback(0, 0, "网页解析失败，未能获取到任何图片")
+                return False, None
+
+            total_imgs = len(img_urls)
+            downloaded_count = 0
+            
+            with ThreadPoolExecutor(max_workers=5) as executor:
+                futures = {}
+                for idx, img_url in enumerate(img_urls):
+                    file_name = f"{str(idx + 1).zfill(3)}.jpg"
+                    save_path = chapter_dir / file_name
+                    future = executor.submit(self._download_and_convert_image, img_url, str(save_path), target_read_url, user_agent)
+                    futures[future] = idx
+                    
+                for future in as_completed(futures):
+                    if cancel_check and cancel_check():
+                        break
+                    if future.result():
+                        downloaded_count += 1
+                    if progress_callback: 
+                        progress_callback(downloaded_count, total_imgs, f"并发下载网页图片: {downloaded_count}/{total_imgs}")
+
+            if cancel_check and cancel_check():
+                return False, None
+
+            if downloaded_count > 0:
+                if progress_callback: progress_callback(100, 100, f"完成: 下载 {downloaded_count} 张图")
                 return True, str(chapter_dir)
             return False, None
 
